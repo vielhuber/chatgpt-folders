@@ -1,5 +1,11 @@
-.custom-chatgpt {
-    background-color: transparent;
+:root:has(.projects-container) body {
+    background-color: transparent !important;
+    isolation: isolate;
+
+    main,
+    [class*='FullHeightPageSurfaceLayout-'] {
+        background-color: transparent !important;
+    }
 
     &:before {
         position: fixed;

@@ -19,23 +19,18 @@ class Extension {
 
     async init() {
         // get access token
-        this.getAccessToken();
+        await this.getAccessToken();
 
         // check activation
         if (!this.extensionShouldBeActive()) {
             return;
         }
 
-        // set active class
-        document.body.classList.add('custom-chatgpt');
-
         // inject images
-        document.documentElement.style.setProperty(
-            '--extension-bg-image',
-            `url("${(typeof browser !== 'undefined' && browser.runtime ? browser.runtime : chrome.runtime).getURL(
-                'bg.gif'
-            )}")`
-        );
+        let runtime = typeof browser !== 'undefined' && browser.runtime ? browser.runtime : chrome.runtime;
+        let $style = document.createElement('style');
+        $style.textContent = `:root { --extension-bg-image: url("${runtime.getURL('bg.gif')}"); }`;
+        document.head.append($style);
 
         // read from cache
         this.loadProjectsFromCache();
@@ -62,11 +57,13 @@ class Extension {
         this.observer_active = true;
     }
 
-    getAccessToken() {
-        let match = document.documentElement.outerHTML.match(/"accessToken":"(.*?)"/);
-        if (match && match[1]) {
-            this.access_token = match[1];
+    async getAccessToken() {
+        let response = await fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+        if (!response.ok) {
+            throw new Error(`Session request failed (${response.status}).`);
         }
+        let session = await response.json();
+        this.access_token = session.accessToken ?? null;
     }
 
     extensionShouldBeActive() {
@@ -138,30 +135,15 @@ class Extension {
                 url += '&cursor=' + cursor;
             }
             url += '&t=' + Date.now();
-            let response = await new Promise((resolve, reject) => {
-                //console.log(url);
-                chrome.runtime.sendMessage(
-                    {
-                        action: 'fetch',
-                        data: {
-                            url: url,
-                            args: {
-                                method: 'GET',
-                                cache: 'no-store',
-                                headers: {
-                                    Authorization: 'Bearer ' + this.access_token,
-                                    'Cache-Control': 'no-cache, no-store, must-revalidate',
-                                    Pragma: 'no-cache',
-                                    Expires: '0'
-                                }
-                            }
-                        }
-                    },
-                    response => {
-                        resolve(response);
-                    }
-                );
+            let request = await fetch(url, {
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { Authorization: 'Bearer ' + this.access_token }
             });
+            if (!request.ok) {
+                throw new Error(`Project request failed (${request.status}).`);
+            }
+            let response = await request.json();
             if (response.items.length > 0) {
                 for (let items__value of response.items) {
                     //console.log(items__value);
@@ -277,13 +259,19 @@ class Extension {
     }
 
     async waitForMainElement() {
-        while (true) {
-            if (document.querySelector('.group.__menu-item[href*="project"]') !== null) {
-                break;
+        for (let attempt = 0; attempt < 300; attempt++) {
+            this.$div =
+                document.querySelector(
+                    '#app-shell-sidebar .sidebar-navigation nav[role="navigation"] > div:last-child'
+                ) ??
+                document.querySelector('.group.__menu-item[href*="project"]')?.closest('div') ??
+                null;
+            if (this.$div !== null) {
+                return;
             }
             await this.sleep(100);
         }
-        this.$div = document.querySelector('.group.__menu-item[href*="project"]').closest('div');
+        throw new Error('Project sidebar was not found after 30 seconds.');
     }
 
     async sleep(ms) {
@@ -444,5 +432,5 @@ class Extension {
 
 (async () => {
     let e = new Extension();
-    e.init();
+    e.init().catch(error => console.error('ChatGPT folders:', error));
 })();

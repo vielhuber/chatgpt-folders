@@ -1,5 +1,10 @@
 {
+    "scripts": {
+        "test": "node --test script.test.js",
+        "test:browser": "node tests/browser.cjs"
+    },
     "devDependencies": {
         "prettier": ">=3"
-    }
+    },
+    "version": "1.1.8"
 }
