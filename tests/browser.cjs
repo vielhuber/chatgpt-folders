@@ -81,6 +81,7 @@ function send(method, params = {}, sessionId) {
                 {
                     frameId: frameTree.frame.id,
                     html:
+                        `<meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'">` +
                         '<style>' +
                         style +
                         '</style><div id="root">' +
@@ -110,12 +111,23 @@ function send(method, params = {}, sessionId) {
                     }
                 ));
                 let extension = new Extension();
+                let heading = 'Team & "<img src=x>"';
                 extension.projects = [{
+                    id: null, name: heading, url: '#', level: 0, icon: '📦', type: 'heading', done: false
+                }, {
                     id: 'g-p-example', name: 'Example <safe>', url: 'https://chatgpt.com/g/g-p-example/project',
-                    level: 0, count: 2, icon: 'folder', type: 'project', done: false
+                    level: 1, count: 2, icon: 'folder', type: 'project', done: true
                 }];
                 extension.injectProjects();
                 if (!document.querySelector('.projects-container')) throw Error('No matching sidebar target');
+                let $heading = document.querySelector('.projects-container__list-item--heading');
+                if ($heading.querySelector('a').title !== heading || !$heading.textContent.includes(heading) ||
+                    $heading.querySelector('img, [data-id], .projects-container__list-link-count') || $heading.hasAttribute('data-id')) {
+                    throw Error('Folder headings must preserve literal text without a project ID or count');
+                }
+                if (!document.querySelector('.projects-container__list-item--done[data-id="g-p-example"]')) {
+                    throw Error('Missing completed project');
+                }
                 await extension.init();
                 document.body.className = 'native-theme';
                 document.querySelector('#root').className = 'native-app';

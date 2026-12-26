@@ -12,17 +12,6 @@ class Extension {
         this.refreshing = false;
     }
 
-    // escape API-derived values before they are interpolated into HTML strings
-    // (insertAdjacentHTML / innerHTML), preventing DOM XSS via project/conversation names
-    escapeHtml(value) {
-        return String(value === null || value === undefined ? '' : value)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }
-
     async init() {
         // get access token
         await this.getAccessToken();
@@ -271,31 +260,37 @@ class Extension {
         $list.className = 'projects-container__list';
         this.$container.append($list);
         for (let project of this.projects) {
-            $list.insertAdjacentHTML(
-                'beforeend',
-                `
-                    <li
-                        class="
-                            projects-container__list-item
-                            projects-container__list-item--${this.escapeHtml(project.type)}
-                            projects-container__list-item--level-${this.escapeHtml(project.level)}
-                            ${project.done === true ? 'projects-container__list-item--done' : ''}
-                        "
-                        style="--project-level: ${Number(project.level)}"
-                        ${project.id !== null ? 'data-id="' + this.escapeHtml(project.id) + '"' : ''}
-                    >
-                        <a
-                            class="projects-container__list-link"
-                            href="${this.escapeHtml(project.url)}"
-                            title="${this.escapeHtml(project.name)}"
-                        >
-                            <span class="projects-container__list-link-icon">${this.escapeHtml(project.icon)}</span>
-                            <span class="projects-container__list-link-name">${this.escapeHtml(project.name)}</span>
-                            ${project.type === 'project' ? '<span class="projects-container__list-link-count">(' + this.escapeHtml(project.count) + ')</span>' : ''}
-                        </a>
-                    </li>
-                `
+            let $item = document.createElement('li');
+            $item.classList.add(
+                'projects-container__list-item',
+                'projects-container__list-item--' + project.type,
+                'projects-container__list-item--level-' + project.level
             );
+            $item.classList.toggle('projects-container__list-item--done', project.done === true);
+            $item.style.setProperty('--project-level', Number(project.level));
+            if (project.id !== null) $item.dataset.id = project.id;
+
+            let $link = document.createElement('a');
+            $link.className = 'projects-container__list-link';
+            $link.href = project.url;
+            $link.title = project.name;
+
+            let $icon = document.createElement('span');
+            $icon.className = 'projects-container__list-link-icon';
+            $icon.textContent = project.icon;
+            let $name = document.createElement('span');
+            $name.className = 'projects-container__list-link-name';
+            $name.textContent = project.name;
+            $link.append($icon, ' ', $name);
+
+            if (project.type === 'project') {
+                let $count = document.createElement('span');
+                $count.className = 'projects-container__list-link-count';
+                $count.textContent = '(' + project.count + ')';
+                $link.append(' ', $count);
+            }
+            $item.append($link);
+            $list.append($item);
         }
         ($anchor?.parentNode ?? $scroll).insertBefore(this.$container, $anchor ?? null);
         this.updateActiveStates();
