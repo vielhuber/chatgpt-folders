@@ -1,9 +1,15 @@
 class Extension {
+    static SCROLL = '[data-app-action-sidebar-scroll], .group\\/scrollport';
+    static PROJECT_SECTION = '[data-app-action-sidebar-section-heading="Projects"]';
+    static HEADER = '[data-app-shell-page-header], #page-header';
+    static TOOLBAR = '[data-app-shell-header-toolbar]';
+    static PROJECT_LABEL = 'data-app-action-sidebar-project-label';
+
     constructor() {
         this.projects = [];
+        this.conversationProjects = new Map();
         this.access_token = null;
-        this.$div = null;
-        this.observer_active = true;
+        this.refreshing = false;
     }
 
     // escape API-derived values before they are interpolated into HTML strings
@@ -32,29 +38,98 @@ class Extension {
         $style.textContent = `:root { --extension-bg-image: url("${runtime.getURL('bg.gif')}"); }`;
         document.head.append($style);
 
-        // read from cache
         this.loadProjectsFromCache();
-        if (this.projects.length > 0) {
-            await this.injectProjects();
-            this.updateActiveStates();
-            this.restoreScrollPosition();
-            this.insertTitleToTop();
+        if (this.projects.length) {
+            this.injectProjects();
         }
-
-        // setup observers
-        this.setupUrlObserver();
-        this.setupTitleObserver();
         this.setupScrollObserver();
 
-        // make the main run
-        this.observer_active = false;
-        await this.fetchProjects();
-        this.storeProjectsInCache();
-        await this.injectProjects();
-        this.updateActiveStates();
-        this.restoreScrollPosition();
-        this.insertTitleToTop();
-        this.observer_active = true;
+        let lastUrl = window.location.href;
+        let lastTitle = document.title;
+        let refreshAt = null;
+        new MutationObserver(records => {
+            for (let { target: $row } of records) {
+                if ($row.dataset.sidebarProjectMode === 'chatgpt') {
+                    this.updateProjectName(
+                        $row.dataset.appActionSidebarProjectId,
+                        $row.getAttribute(Extension.PROJECT_LABEL)
+                    );
+                    refreshAt = Date.now() + 1000;
+                }
+            }
+        }).observe(document.body, { subtree: true, attributes: true, attributeFilter: [Extension.PROJECT_LABEL] });
+
+        setInterval(async () => {
+            let urlChanged = lastUrl !== window.location.href;
+            let titleChanged = lastTitle !== document.title;
+            if (urlChanged || titleChanged) {
+                lastUrl = window.location.href;
+                lastTitle = document.title;
+                refreshAt = Date.now() + 1000;
+                this.updateActiveStates();
+                if (titleChanged && !urlChanged) {
+                    this.updateProjectName(
+                        this.activeProject?.id,
+                        document.querySelector('a[href="#edit-title"]')?.innerText
+                    );
+                }
+            }
+            if (
+                !this.$container?.isConnected ||
+                !this.$sidebar?.isConnected ||
+                (!this.$sidebar.matches(Extension.PROJECT_SECTION) && document.querySelector(Extension.PROJECT_SECTION))
+            ) {
+                this.injectProjects();
+            }
+            if (
+                urlChanged ||
+                titleChanged ||
+                !this.$title?.isConnected ||
+                (!this.$title.closest(Extension.TOOLBAR) && document.querySelector(Extension.TOOLBAR))
+            ) {
+                this.insertTitleToTop();
+            }
+            if (!this.refreshing && refreshAt !== null && Date.now() >= refreshAt) {
+                refreshAt = null;
+                await this.refreshProjects();
+            }
+        }, 500);
+
+        await this.refreshProjects();
+    }
+
+    async refreshProjects() {
+        this.refreshing = true;
+        try {
+            let remaining = await this.fetchProjects();
+            this.injectProjects();
+            this.storeProjectsInCache();
+            for (let [project, conversations] of remaining) {
+                let count = conversations.items.length;
+                while (conversations.cursor) {
+                    conversations = await this.fetchPage(
+                        encodeURIComponent(project.id) + '/conversations?limit=50&owned_only=false',
+                        conversations.cursor
+                    );
+                    count += conversations.items.length;
+                    this.indexConversations(project, conversations.items);
+                }
+                project.count = count;
+                let $count = this.$container?.querySelector(
+                    `[data-id="${CSS.escape(project.id)}"] .projects-container__list-link-count`
+                );
+                if ($count) $count.textContent = '(' + count + ')';
+            }
+            if (remaining.size) {
+                this.storeProjectsInCache();
+                this.updateActiveStates();
+                this.insertTitleToTop();
+            }
+        } catch (error) {
+            console.error('ChatGPT folders:', error);
+        } finally {
+            this.refreshing = false;
+        }
     }
 
     async getAccessToken() {
@@ -70,54 +145,15 @@ class Extension {
         return !(window.location.host.indexOf('chatgpt.com') === -1 || this.access_token === null);
     }
 
-    async setupUrlObserver() {
-        let last_url = window.location.href;
-        setInterval(async () => {
-            if (last_url !== window.location.href) {
-                this.insertTitleToTop();
-                last_url = window.location.href;
-                if (this.observer_active === true) {
-                    this.observer_active = false;
-                    //console.log('RUN URL OBSERVER');
-                    await this.waitForMainElement();
-                    await this.sleep(1000); // small delay to ensure data is ready server side
-                    await this.fetchProjects();
-                    this.storeProjectsInCache();
-                    await this.injectProjects();
-                    this.updateActiveStates();
-                    this.restoreScrollPosition();
-                    this.observer_active = true;
-                }
-            }
-        }, 500);
-    }
-
-    async setupTitleObserver() {
-        let last_title = document.title;
-        setInterval(async () => {
-            if (last_title !== document.title) {
-                this.insertTitleToTop();
-                last_title = document.title;
-                if (this.observer_active === true) {
-                    this.observer_active = false;
-                    //console.log('RUN TITLE OBSERVER');
-                    // update name in projects first
-                    this.updateNameOfActiveProject();
-                    await this.sleep(15000); // small delay to ensure data is ready server side
-                    await this.fetchProjects();
-                    this.storeProjectsInCache();
-                    await this.injectProjects();
-                    this.updateActiveStates();
-                    this.restoreScrollPosition();
-                    this.observer_active = true;
-                }
-            }
-        }, 500);
-    }
-
     loadProjectsFromCache() {
-        if (localStorage.getItem('projects') !== null) {
-            this.projects = JSON.parse(localStorage.getItem('projects'));
+        try {
+            let cached = JSON.parse(localStorage.getItem('projects'));
+            if (Array.isArray(cached)) {
+                this.projects = cached;
+            }
+        } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            localStorage.removeItem('projects');
         }
     }
 
@@ -125,308 +161,220 @@ class Extension {
         localStorage.setItem('projects', JSON.stringify(this.projects));
     }
 
-    async fetchProjects() {
-        //console.log('fetchProjects(): START');
-        this.projects = [];
-        let cursor = null;
-        while (true) {
-            let url = 'https://chatgpt.com/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=10';
-            if (cursor !== null) {
-                url += '&cursor=' + cursor;
-            }
-            url += '&t=' + Date.now();
-            let request = await fetch(url, {
-                credentials: 'same-origin',
-                cache: 'no-store',
-                headers: { Authorization: 'Bearer ' + this.access_token }
-            });
-            if (!request.ok) {
-                throw new Error(`Project request failed (${request.status}).`);
-            }
-            let response = await request.json();
-            if (response.items.length > 0) {
-                for (let items__value of response.items) {
-                    //console.log(items__value);
-                    let id = items__value.gizmo.gizmo.short_url,
-                        name = items__value.gizmo.gizmo.display.name,
-                        url = 'https://chatgpt.com/g/' + items__value.gizmo.gizmo.short_url + '/project',
-                        level = 0;
-                    if (id.split('-').length > 3) {
-                        id = id.split('-').slice(0, 3).join('-');
-                    }
-                    if (name.split(' - ').length > 1) {
-                        level = name.split(' - ').length - 1;
-                    }
-                    this.projects.push({
-                        id: id,
-                        name: name,
-                        url: url,
-                        level: level,
-                        count: items__value.conversations.items.length,
-                        icon: '📁',
-                        type: 'project',
-                        done: name.toLowerCase().includes('done') || name.toLowerCase().includes('erledigt')
-                    });
-                }
-            }
-            if (response.cursor !== null) {
-                cursor = response.cursor;
-            } else {
-                break;
-            }
+    async fetchPage(path, cursor) {
+        let url = '/backend-api/gizmos/' + path;
+        if (cursor) {
+            url += '&cursor=' + encodeURIComponent(cursor);
         }
-        // sort projects by name
-        this.projects.sort((a, b) => {
-            let name_a = a.name,
-                name_b = b.name,
-                done_a = a.done,
-                done_b = b.done,
-                unsorted_a = a.name.toLowerCase().includes('ungeordnet'),
-                unsorted_b = b.name.toLowerCase().includes('ungeordnet');
-            if (done_a && !done_b) {
-                return 1;
-            }
-            if (!done_a && done_b) {
-                return -1;
-            }
-            if (unsorted_a && !unsorted_b) {
-                return 1;
-            }
-            if (!unsorted_a && unsorted_b) {
-                return -1;
-            }
-            return name_a.localeCompare(name_b, undefined, {
-                numeric: true,
-                sensitivity: 'base'
-            });
+        let response = await fetch(url, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { Authorization: 'Bearer ' + this.access_token }
         });
-        // insert headings
-        let projects_with_headings = [],
-            projects_with_headings_orig = this.projects,
-            last_heading = null,
-            this_heading = null,
-            max_levels = 0;
-        for (let projects__value of projects_with_headings_orig) {
-            if (projects__value.name.split(' - ').length - 1 > max_levels) {
-                max_levels = projects__value.name.split(' - ').length - 1;
-            }
+        if (!response.ok) {
+            throw new Error(`Project request failed (${response.status}).`);
         }
-        //console.log('max_levels: ' + max_levels);
-        for (let i = 0; i <= max_levels; i++) {
-            projects_with_headings = [];
-            last_heading = null;
-            this_heading = null;
-            for (let projects__value of projects_with_headings_orig) {
-                if (projects__value.name.split(' - ').length > 1) {
-                    this_heading = projects__value.name.split(' - ')[0];
-                    if (last_heading !== this_heading) {
-                        last_heading = this_heading;
-                        projects_with_headings.push({
-                            id: null,
-                            name: this_heading,
-                            url: '#',
-                            level: i,
-                            count: 0,
-                            icon: '📦',
-                            type: 'heading',
-                            done: projects__value.done
-                        });
-                    }
-                    if (projects__value.name.split(' - ').length > 1) {
-                        projects__value.name = projects__value.name.split(' - ').slice(1).join(' - ');
-                    }
-                }
-                projects_with_headings.push(projects__value);
-            }
-            projects_with_headings_orig = projects_with_headings;
-            //console.log(projects_with_headings);
-            //console.log(this.projects);
-        }
-        //console.log(this.projects);
-        this.projects = projects_with_headings;
-
-        // modify done
-        for (let projects__value of this.projects) {
-            if (projects__value.done) {
-                if (projects__value.type === 'heading') {
-                    projects__value.icon = '✅';
-                }
-            }
-        }
-
-        //console.log(this.projects);
-        //console.log('fetchProjects(): END');
+        return response.json();
     }
 
-    async waitForMainElement() {
-        for (let attempt = 0; attempt < 300; attempt++) {
-            this.$div =
-                document.querySelector(
-                    '#app-shell-sidebar .sidebar-navigation nav[role="navigation"] > div:last-child'
-                ) ??
-                document.querySelector('.group.__menu-item[href*="project"]')?.closest('div') ??
-                null;
-            if (this.$div !== null) {
-                return;
+    indexConversations(project, conversations) {
+        for (let conversation of conversations) {
+            if (conversation.id) this.conversationProjects.set(conversation.id, project);
+        }
+    }
+
+    async fetchProjects() {
+        let projects = [];
+        let conversations = new Map();
+        let cursor = null;
+        do {
+            let page = await this.fetchPage('snorlax/sidebar?conversations_per_gizmo=10&owned_only=false', cursor);
+            for (let item of page.items) {
+                if (!item?.gizmo?.gizmo || !item.conversations) continue;
+                let { id, short_url: shortUrl, display } = item.gizmo.gizmo;
+                let name = display.name;
+                id ??= shortUrl.split('-').slice(0, 3).join('-');
+                let { items, cursor: next } = item.conversations;
+                let done = /done|erledigt/i.test(name);
+                let project = {
+                    id,
+                    name,
+                    url: 'https://chatgpt.com/g/' + encodeURIComponent(shortUrl || id) + '/project',
+                    level: name.split(' - ').length - 1,
+                    count: next ? items.length + '+' : items.length,
+                    icon: done ? '✅' : '📁',
+                    type: 'project',
+                    done
+                };
+                projects.push(project);
+                conversations.set(project, item.conversations);
             }
-            await this.sleep(100);
+            cursor = page.cursor;
+        } while (cursor);
+        this.conversationProjects.clear();
+        for (let [project, page] of conversations) {
+            this.indexConversations(project, page.items);
+            if (!page.cursor) conversations.delete(project);
         }
-        throw new Error('Project sidebar was not found after 30 seconds.');
+        projects.sort((a, b) => {
+            if (a.done !== b.done) return a.done ? 1 : -1;
+            let unsortedA = /ungeordnet/i.test(a.name);
+            let unsortedB = /ungeordnet/i.test(b.name);
+            if (unsortedA !== unsortedB) return unsortedA ? 1 : -1;
+            return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+        });
+        let rows = [];
+        let previous = [];
+        for (let project of projects) {
+            let path = project.name.split(' - ');
+            project.fullName = project.name;
+            project.name = path.pop();
+            let shared = 0;
+            while (shared < path.length && previous[shared] === path[shared]) {
+                shared++;
+            }
+            for (let level = shared; level < path.length; level++) {
+                rows.push({
+                    id: null,
+                    name: path[level],
+                    url: '#',
+                    level,
+                    count: 0,
+                    icon: project.done ? '✅' : '📦',
+                    type: 'heading',
+                    done: project.done
+                });
+            }
+            rows.push(project);
+            previous = path;
+        }
+        this.projects = rows;
+        return conversations;
     }
 
-    async sleep(ms) {
-        await new Promise(resolve => setTimeout(() => resolve(), ms));
-    }
+    injectProjects() {
+        let $scroll = document.querySelector(Extension.SCROLL);
+        let $anchor =
+            document.querySelector(Extension.PROJECT_SECTION) ??
+            $scroll?.querySelector('[data-app-action-sidebar-section]') ??
+            document.querySelector('#app-shell-sidebar .sidebar-navigation nav[role="navigation"] > div:last-child') ??
+            document.querySelector('.group.__menu-item[href$="/project"]')?.closest('div');
+        this.$sidebar = $anchor ?? $scroll;
+        if (!this.$sidebar) {
+            return;
+        }
 
-    async injectProjects() {
-        // wait for main element
-        await this.waitForMainElement();
-        //console.log('injectProjects(): START');
-        //console.log(this.$div);
-        if (this.$div.querySelector('.group.__menu-item:not(:first-child)') !== null) {
-            this.$div.querySelectorAll('.group.__menu-item:not(:first-child)').forEach($el => {
-                // hide first (also important for subsequent runs)
-                $el.classList.remove('visible');
-                // show opened
-                if ($el.nextElementSibling !== null && $el.nextElementSibling.classList.contains('overflow-hidden')) {
-                    //$el.style.opacity = 0.5;
-                    //$el.style.display = 'none';
-                    $el.classList.add('visible');
-                }
-            });
-        }
-        if (document.querySelector('.projects-container') !== null) {
-            document.querySelector('.projects-container').remove();
-        }
-        let $child = new DOMParser().parseFromString(
-            `
-                <div class="projects-container">
-                    <ul class="projects-container__list">
-                    </ul>
-                </div>
-            `,
-            'text/html'
-        ).body.childNodes[0];
-        this.$div.parentNode.insertBefore($child, this.$div);
-        //console.log(this.projects);
-        for (let projects__value of this.projects) {
-            $child.querySelector('.projects-container__list').insertAdjacentHTML(
+        this.$container?.remove();
+        this.$container = document.createElement('div');
+        this.$container.className = 'projects-container';
+        let $list = document.createElement('ul');
+        $list.className = 'projects-container__list';
+        this.$container.append($list);
+        for (let project of this.projects) {
+            $list.insertAdjacentHTML(
                 'beforeend',
                 `
                     <li
                         class="
                             projects-container__list-item
-                            projects-container__list-item--${this.escapeHtml(projects__value.type)}
-                            projects-container__list-item--level-${this.escapeHtml(projects__value.level)}
-                            ${projects__value.done === true ? 'projects-container__list-item--done' : ''}
+                            projects-container__list-item--${this.escapeHtml(project.type)}
+                            projects-container__list-item--level-${this.escapeHtml(project.level)}
+                            ${project.done === true ? 'projects-container__list-item--done' : ''}
                         "
-                        ${projects__value.id !== null ? 'data-id="' + this.escapeHtml(projects__value.id) + '"' : ''}
+                        style="--project-level: ${Number(project.level)}"
+                        ${project.id !== null ? 'data-id="' + this.escapeHtml(project.id) + '"' : ''}
                     >
                         <a
                             class="projects-container__list-link"
-                            href="${this.escapeHtml(projects__value.url)}"
-                            title="${this.escapeHtml(projects__value.name)}"
+                            href="${this.escapeHtml(project.url)}"
+                            title="${this.escapeHtml(project.name)}"
                         >
-                            <span class="projects-container__list-link-icon">${this.escapeHtml(projects__value.icon)}</span>
-                            <span class="projects-container__list-link-name">${this.escapeHtml(projects__value.name)}</span>
-                            ${projects__value.type === 'project' ? '<span class="projects-container__list-link-count">(' + this.escapeHtml(projects__value.count) + ')</span>' : ''}
+                            <span class="projects-container__list-link-icon">${this.escapeHtml(project.icon)}</span>
+                            <span class="projects-container__list-link-name">${this.escapeHtml(project.name)}</span>
+                            ${project.type === 'project' ? '<span class="projects-container__list-link-count">(' + this.escapeHtml(project.count) + ')</span>' : ''}
                         </a>
                     </li>
                 `
             );
         }
-        //console.log('injectProjects(): END');
+        ($anchor?.parentNode ?? $scroll).insertBefore(this.$container, $anchor ?? null);
+        this.updateActiveStates();
+        this.restoreScrollPosition();
+        this.insertTitleToTop();
     }
 
     updateActiveStates() {
-        //console.log('updateActiveStates(): START');
-        if (document.querySelector('.projects-container__list-item') !== null) {
-            document.querySelectorAll('.projects-container__list-item').forEach($el => {
-                if (window.location.href.includes($el.getAttribute('data-id'))) {
-                    $el.classList.add('projects-container__list-item--active');
-                } else {
-                    $el.classList.remove('projects-container__list-item--active');
-                }
-            });
+        let [, route, slug] = new URL(window.location.href).pathname.split('/');
+        this.activeProject = route === 'c' ? this.conversationProjects.get(slug) : undefined;
+        if (route === 'g') {
+            this.activeProject = this.projects.find(
+                project => project.id && (slug === project.id || slug?.startsWith(project.id + '-'))
+            );
         }
-        //console.log('updateActiveStates(): END');
+        this.$container?.querySelectorAll('[data-id]').forEach($item => {
+            $item.classList.toggle(
+                'projects-container__list-item--active',
+                $item.dataset.id === this.activeProject?.id
+            );
+        });
     }
 
-    updateNameOfActiveProject() {
-        if (document.querySelector('a[href="#edit-title"]') !== null) {
-            if (document.querySelector('.projects-container__list-item') !== null) {
-                document.querySelectorAll('.projects-container__list-item').forEach($el => {
-                    if (window.location.href.includes($el.getAttribute('data-id'))) {
-                        let name = document.querySelector('a[href="#edit-title"]').innerText;
-                        if (name.split(' - ').length > 1) {
-                            name = name.split(' - ').slice(1).join(' - ');
-                        }
-                        $el.querySelector('.projects-container__list-link-name').innerText = name;
-                    }
-                });
-            }
-        }
+    updateProjectName(id, name) {
+        if (!id || !name) return;
+        let $item = this.$container?.querySelector(`[data-id="${CSS.escape(id)}"]`);
+        if (!$item) return;
+        let leaf = name.split(' - ').pop();
+        $item.querySelector('.projects-container__list-link-name').textContent = leaf;
+        $item.querySelector('a').title = leaf;
     }
 
     setupScrollObserver() {
-        let $el = document.querySelector('.group\\/scrollport');
-        if ($el !== null) {
-            $el.addEventListener('scroll', () => {
-                localStorage.setItem('scrollPos', $el.scrollTop);
-            });
-        }
+        document.addEventListener(
+            'scroll',
+            event => {
+                if (event.target === this.$scroll) {
+                    localStorage.setItem('scrollPos', this.$scroll.scrollTop);
+                }
+            },
+            true
+        );
     }
 
     restoreScrollPosition() {
-        let $el = document.querySelector('.group\\/scrollport');
-        if ($el !== null) {
-            let scrollPos = localStorage.getItem('scrollPos');
-            if (scrollPos !== null) {
-                $el.scrollTop = parseInt(scrollPos, 10);
-            }
+        this.$scroll = this.$container.closest(Extension.SCROLL) ?? document.querySelector(Extension.SCROLL);
+        let scrollPosition = localStorage.getItem('scrollPos');
+        if (this.$scroll && scrollPosition !== null) {
+            this.$scroll.scrollTop = Number(scrollPosition);
         }
     }
 
     insertTitleToTop() {
-        let $el = document.querySelector('#page-header > .flex.items-center:last-child');
-        if ($el !== null && window.location.href.includes('/c/')) {
-            let title = document.title;
-            title = title.replace(/^ChatGPT | /, '');
-            title = title.replace(/^ChatGPT - /, '');
-            title = title.replace(/^ChatGPT/, '');
-            if (title === '') {
-                return;
-            }
-            // escape the conversation title before building markup (innerHTML sink below)
-            title = this.escapeHtml(title);
+        this.$title?.remove();
+        if (!new URL(window.location.href).pathname.includes('/c/')) return;
+        let $header =
+            document.querySelector(Extension.TOOLBAR) ??
+            document.querySelector(Extension.HEADER) ??
+            document.querySelector('[data-app-shell-main-titlebar]');
+        let title = document.title.replace(/^ChatGPT(?:\s*[-|–]\s*|$)|\s*[-|–]\s*ChatGPT$/g, '').trim();
+        if (!$header || !title) return;
 
-            if (title.includes(' - ')) {
-                let project_url = window.location.href;
-                if (project_url.includes('/g/')) {
-                    project_url = project_url.replace(/^(.+\/g\/(.+?)\/).+/, '$1');
-                }
-                title = title.replace(
-                    /(.+) - (.+)/,
-                    '<a href="' + this.escapeHtml(project_url) + '" class="text-token-text-tertiary">$1</a><span>-</span><span>$2</span>'
-                );
-            } else {
-                title = '<span>' + title + '</span>';
+        this.$title = document.createElement('div');
+        this.$title.className = 'flex items-center font-bold header-title';
+        this.$title.append('💬 ');
+        if (this.activeProject) {
+            let $link = document.createElement('a');
+            $link.href = this.activeProject.url;
+            $link.textContent = this.activeProject.fullName ?? this.activeProject.name;
+            let prefix = $link.textContent + ' - ';
+            if (title.startsWith(prefix)) {
+                title = title.slice(prefix.length);
             }
-            title = '<span>💬</span>' + title + '<span>💬</span>';
-            if (document.querySelector('.header-title') !== null) {
-                document.querySelector('.header-title').innerHTML = title;
-            } else {
-                $el.before(
-                    new DOMParser().parseFromString(
-                        '<div class="flex items-center font-bold header-title">' + title + '</div>',
-                        'text/html'
-                    ).body.childNodes[0]
-                );
-                if ($el.parentNode.querySelector('.start-1\\/2') !== null) {
-                    $el.parentNode.querySelector('.start-1\\/2').remove();
-                }
-            }
+            this.$title.append($link, ' - ');
         }
+        let $name = document.createElement('span');
+        $name.textContent = title;
+        this.$title.append($name, ' 💬');
+        $header.insertBefore(this.$title, $header.querySelector(':scope > .flex.items-center:last-child'));
     }
 }
 
